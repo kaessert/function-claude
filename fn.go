@@ -392,43 +392,56 @@ func (f *Function) operationPipeline(ctx context.Context, log logging.Logger, d 
 		return d.rsp, nil
 	}
 
-	if len(rs) != 1 {
-		response.Fatal(d.rsp, errors.New("too many resources sent to the function. expected 1"))
-		return d.rsp, err
-	}
+	// The watched-resource slot may contain N>=1 resources. WatchOperations
+	// always populate it with exactly one (the resource whose change triggered
+	// the Operation). CronOperations and plain Operations using matchLabels
+	// can populate it with several. We render the prompt template and invoke
+	// the model independently for each watched resource, then merge all the
+	// desired outputs into the response.
+	desiredAll := make(map[string]*fnv1.Resource)
+	responses := make([]string, 0, len(rs))
 
-	rb, err := json.MarshalIndent(rs[0].Resource.UnstructuredContent(), "", "    ")
-	if err != nil {
-		response.Fatal(d.rsp, errors.New("failed to unmarshal required resource"))
-		return d.rsp, err
-	}
+	for i, r := range rs {
+		rb, err := json.MarshalIndent(r.Resource.UnstructuredContent(), "", "    ")
+		if err != nil {
+			response.Fatal(d.rsp, errors.Wrapf(err, "failed to marshal required resource at index %d", i))
+			return d.rsp, err
+		}
 
-	vars := &strings.Builder{}
-	if err := prompt.Execute(vars, &OperationVariables{Input: d.in.UserPrompt, Resources: string(rb)}); err != nil {
-		response.Fatal(d.rsp, errors.Wrapf(err, "cannot build prompt from template"))
-		return d.rsp, err
-	}
+		vars := &strings.Builder{}
+		if err := prompt.Execute(vars, &OperationVariables{Input: d.in.UserPrompt, Resources: string(rb)}); err != nil {
+			response.Fatal(d.rsp, errors.Wrapf(err, "cannot build prompt from template for resource at index %d", i))
+			return d.rsp, err
+		}
 
-	log.Debug("Using prompt", "prompt", vars.String())
+		log.Debug("Using prompt", "prompt", vars.String(), "resourceIndex", i)
 
-	resp, err := f.ai.Invoke(ctx, d.cred, d.in.SystemPrompt, vars.String(), d.in.ModelName)
+		resp, err := f.ai.Invoke(ctx, d.cred, d.in.SystemPrompt, vars.String(), d.in.ModelName)
+		if err != nil {
+			response.Fatal(d.rsp, errors.Wrapf(err, "failed to run chain for resource at index %d", i))
+			return d.rsp, err
+		}
 
-	if err != nil {
-		response.Fatal(d.rsp, errors.Wrap(err, "failed to run chain"))
-		return d.rsp, err
-	}
+		desired, cleanResp, err := f.resourceFrom(resp)
+		if err != nil {
+			// we didn't get a JSON based response from claude for this resource;
+			// skip its desired output but include the cleaned text in the event.
+			log.Debug("failed to get a JSON response back, no desired resources will be sent back to crossplane for this watched resource", "resourceIndex", i)
+		}
 
-	desired, cleanResp, err := f.resourceFrom(resp)
-	if err != nil {
-		// we didn't get a JSON based response from claude
-		log.Debug("failed to get a JSON response back, no desired resources will be sent back to crossplane")
+		for k, v := range desired {
+			desiredAll[k] = v
+		}
+		responses = append(responses, cleanResp)
 	}
 
 	response.ConditionTrue(d.rsp, "FunctionSuccess", "Success").TargetCompositeAndClaim()
-	// Use cleaned response for event message (markdown stripped, works in both success and error cases)
-	response.Normal(d.rsp, cleanResp)
+	// Use cleaned response(s) for event message (markdown stripped). When
+	// multiple resources were processed, separate each model response with
+	// a clear delimiter so the event remains readable.
+	response.Normal(d.rsp, strings.Join(responses, "\n---\n"))
 
-	d.rsp.Desired.Resources = desired
+	d.rsp.Desired.Resources = desiredAll
 	return d.rsp, nil
 }
 

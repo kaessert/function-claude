@@ -248,6 +248,58 @@ metadata:
 				},
 			},
 		},
+		"MultiResourceOperationPipeline": {
+			reason: "We should iterate over all watched resources, invoking the model once per resource and joining responses.",
+			args: args{
+				ai: &mockAgentInvoker{
+					InvokeFn: func(_ context.Context, _, _, _, _ string) (string, error) {
+						return `model-response`, nil
+					},
+				},
+				req: &fnv1.RunFunctionRequest{
+					Meta: &fnv1.RequestMeta{Tag: "hello"},
+					Input: resource.MustStructJSON(`{
+						"apiVersion": "claude.fn.upbound.io/v1alpha1",
+						"kind": "Prompt",
+						"systemPrompt": "I'm a system",
+						"userPrompt": "I'm a user"
+					}`),
+					Credentials: mockCredentials(),
+					RequiredResources: map[string]*fnv1.Resources{
+						"ops.crossplane.io/watched-resource": {
+							Items: []*fnv1.Resource{
+								{Resource: &structpb.Struct{}},
+								{Resource: &structpb.Struct{}},
+								{Resource: &structpb.Struct{}},
+							},
+						},
+					},
+					Desired: &fnv1.State{},
+				},
+			},
+			want: want{
+				rsp: &fnv1.RunFunctionResponse{
+					Meta: &fnv1.ResponseMeta{
+						Tag: "hello",
+						Ttl: &durationpb.Duration{
+							Seconds: 60,
+						},
+					},
+					Results: []*fnv1.Result{{
+						Severity: fnv1.Severity_SEVERITY_NORMAL,
+						Message:  "model-response\n---\nmodel-response\n---\nmodel-response",
+						Target:   fnv1.Target_TARGET_COMPOSITE.Enum(),
+					}},
+					Conditions: []*fnv1.Condition{{
+						Type:   "FunctionSuccess",
+						Status: fnv1.Status_STATUS_CONDITION_TRUE,
+						Reason: "Success",
+						Target: fnv1.Target_TARGET_COMPOSITE_AND_CLAIM.Enum(),
+					}},
+					Desired: &fnv1.State{},
+				},
+			},
+		},
 	}
 
 	for name, tc := range cases {
